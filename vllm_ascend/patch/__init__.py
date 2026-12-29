@@ -219,8 +219,11 @@
 #       Ascend lookup after an async layer commit. Router behavior and load
 #       scope are owned by downstream instances rather than patched upstream
 #       classes; upstream torch.distributed communication runs over HCCL. The
-#       Ascend async worker binds STAIR rearrangements to the fault-tolerance
-#       epoch/group and reports recoverable failures through readiness.
+#       Ascend async worker reports recoverable failures through readiness.
+#       On FT retry, Ascend retires the old worker and starts a fresh one after
+#       groups are rebuilt. The replacement worker creates its policy
+#       subprocess inside the new thread, so retry does not wait for that cold
+#       start.
 #    Related PR (if no, explain why):
 #       https://github.com/vllm-project/vllm/pull/49700
 #    Related RFC:

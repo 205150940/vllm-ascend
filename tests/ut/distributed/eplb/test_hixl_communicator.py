@@ -278,6 +278,55 @@ def test_hixl_close_retains_resources_on_disconnect_failure(monkeypatch):
     assert not communicator._engine.finalized
 
 
+def test_hixl_rebinds_coordination_to_rebuilt_group(monkeypatch):
+    session = _bare_session(monkeypatch)
+    old_group = session._cpu_group
+    session._requests = [7]
+    rebuilt_group = MagicMock()
+    rebuilt_group.rank.return_value = 1
+    rebuilt_group.size.return_value = 3
+
+    with pytest.raises(RuntimeError, match="transfers are pending"):
+        session.rebind_cpu_group(rebuilt_group)
+    assert session._cpu_group is old_group
+
+    session._requests.clear()
+    session.rebind_cpu_group(rebuilt_group)
+
+    assert session._cpu_group is rebuilt_group
+    assert session._rank == 1
+    assert session._world_size == 3
+
+
+def test_hixl_rebind_rejects_transfer_in_flight(monkeypatch):
+    session = _bare_session(monkeypatch)
+    old_group = session._cpu_group
+    session._transfer_in_flight = True
+
+    with pytest.raises(RuntimeError, match="transfers are pending"):
+        session.rebind_cpu_group(MagicMock())
+
+    assert session._cpu_group is old_group
+
+
+@pytest.mark.parametrize(
+    ("attribute", "message"),
+    [
+        ("_error", "closed or failed"),
+        ("_group_error", "CPU group failed"),
+    ],
+)
+def test_hixl_rebind_preserves_failed_session_ownership(monkeypatch, attribute, message):
+    session = _bare_session(monkeypatch)
+    old_group = session._cpu_group
+    setattr(session, attribute, RuntimeError("previous failure"))
+
+    with pytest.raises(RuntimeError, match=message):
+        session.rebind_cpu_group(MagicMock())
+
+    assert session._cpu_group is old_group
+
+
 def _bare_session(monkeypatch):
     monkeypatch.setattr(torch.accelerator, "current_stream", MagicMock())
     group = MagicMock()

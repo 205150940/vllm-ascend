@@ -102,6 +102,8 @@ def test_scale_down_validates_draft_before_retry(tmp_path, monkeypatch, draft_nu
         sentinel.scale_down(request)
         recover.assert_called_once_with(request)
         worker.execute_dummy_batch.assert_called_once_with()
+        assert not worker.model_runner.eplb_state.is_async
+        assert worker.model_runner.eplb_state._suspended
     else:
         with pytest.raises(ValueError, match=error):
             sentinel.scale_down(request)

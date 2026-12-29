@@ -17,6 +17,7 @@ from multiprocessing.connection import Connection
 import numpy as np
 import numpy.typing as npt
 import torch
+from torch.distributed import ProcessGroup
 from vllm.distributed import get_eplb_group
 from vllm.distributed.eplb.policy import AbstractEplbPolicy, EplbStats
 
@@ -290,6 +291,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
         *,
         last_committed_mean_ratios: np.ndarray | None = None,
         rank_node_ids: np.ndarray | None = None,
+        cpu_group: ProcessGroup | None = None,
     ) -> torch.Tensor:
         """Plan from upstream EPLB stats or Ascend's prepared load samples."""
         if isinstance(stats, EplbStats):
@@ -341,7 +343,8 @@ class StairEplbPolicy(AbstractEplbPolicy):
                 raise ValueError("rank_node_ids must contain one non-negative integer per rank")
             if len(np.unique(node_ids)) != num_nodes:
                 raise ValueError("num_nodes must match the distinct rank_node_ids")
-        cpu_group = get_eplb_group().cpu_group
+        if cpu_group is None:
+            cpu_group = get_eplb_group().cpu_group
         if cpu_group.size() != num_ranks:
             raise RuntimeError("STAIR topology does not match the stage-local EPLB group")
 

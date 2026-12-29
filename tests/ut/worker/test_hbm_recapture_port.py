@@ -147,7 +147,7 @@ def retry_worker():
         recover_acl_graphs=Mock(side_effect=lambda *_: events.append("graphs")),
     )
     sentinel = ns["WorkerSentinel"].__new__(ns["WorkerSentinel"])
-    sentinel.worker = NS(rank=0, vllm_config=NS(), model_runner=NS())
+    sentinel.worker = NS(rank=0, vllm_config=NS(), model_runner=NS(eplb_state=None))
     sentinel._requires_restart = False
     sentinel.worker_faulted = True
 
@@ -188,6 +188,53 @@ def test_recovery_stage_order(retry_worker, mode, device):
         ns["mooncake_recovery"].restore_kv_transfer_resources.assert_not_called()
     assert sentinel.fault_info is None
     assert not sentinel.worker_faulted and not sentinel._requires_restart
+
+
+def test_retry_restarts_the_eplb_worker_after_rebuilding_groups(retry_worker):
+    sentinel, _, events = retry_worker
+    eplb_state = NS(
+        is_async=True,
+        stop_async_loop_for_retry=Mock(side_effect=lambda: events.append("stop_eplb")),
+        start_async_loop_after_retry=Mock(side_effect=lambda: events.append("start_eplb")),
+    )
+    sentinel.worker.model_runner.eplb_state = eplb_state
+
+    sentinel.retry(NS(instruction="retry", request_id="round"))
+
+    assert events == ["prepare", "stop_eplb", "reset", "groups", "transfers", "graphs", "start_eplb"]
+    eplb_state.stop_async_loop_for_retry.assert_called_once_with()
+    eplb_state.start_async_loop_after_retry.assert_called_once_with()
+
+
+def test_scale_down_leaves_eplb_cleanup_to_the_upstream_flow(retry_worker):
+    sentinel, _, _ = retry_worker
+    eplb_state = NS(
+        is_async=True,
+        stop_async_loop_for_retry=Mock(),
+        start_async_loop_after_retry=Mock(),
+    )
+    sentinel.worker.model_runner.eplb_state = eplb_state
+
+    sentinel.retry(NS(instruction="scale_down", request_id="round"))
+
+    eplb_state.stop_async_loop_for_retry.assert_not_called()
+    eplb_state.start_async_loop_after_retry.assert_not_called()
+
+
+def test_failed_eplb_restart_keeps_the_worker_quarantined(retry_worker):
+    sentinel, _, _ = retry_worker
+    eplb_state = NS(
+        is_async=True,
+        stop_async_loop_for_retry=Mock(),
+        start_async_loop_after_retry=Mock(side_effect=RuntimeError("worker start failed")),
+    )
+    sentinel.worker.model_runner.eplb_state = eplb_state
+
+    with pytest.raises(RuntimeError, match="worker start failed"):
+        sentinel.retry(NS(instruction="retry", request_id="round"))
+
+    assert sentinel.worker_faulted
+    assert sentinel._requires_restart
 
 
 @pytest.mark.parametrize("stage", ["reset", "groups", "transfers", "graphs"])

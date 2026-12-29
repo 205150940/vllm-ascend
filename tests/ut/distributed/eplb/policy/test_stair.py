@@ -87,6 +87,37 @@ class TestStairLoadStatistics(unittest.TestCase):
 
         np.testing.assert_array_equal(planner.call_args.kwargs["sample_counts"], prepared.sample_counts)
 
+    def test_rebalance_uses_explicit_cycle_cpu_group(self):
+        policy = StairEplbPolicy(StairConfig())
+        cycle_group = SimpleNamespace(size=lambda: 2)
+        current = np.array([[[0], [1]]])
+        plan = StairPlan(
+            rank_expert_ids=current.copy(),
+            source_rank_ids=np.array([[[0], [1]]]),
+            source_slot_ids=np.zeros_like(current),
+            predicted_mean_ratios=np.array([np.nan]),
+            imbalance_ratios=np.ones((1, 4)),
+        )
+
+        with (
+            patch(
+                "vllm_ascend.distributed.eplb.policy.stair.get_eplb_group",
+                side_effect=AssertionError("cycle group must not be rediscovered"),
+            ),
+            patch.object(policy, "plan_sharded_rebalance", return_value=plan) as planner,
+        ):
+            policy.rebalance_experts(
+                torch.tensor([[8.0, 7.0]]),
+                2,
+                1,
+                1,
+                2,
+                torch.tensor([[0, 1]]),
+                cpu_group=cycle_group,
+            )
+
+        assert planner.call_args.kwargs["cpu_group"] is cycle_group
+
     def test_compression_preserves_all_steps_as_weighted_bins(self):
         samples = np.arange(20).reshape(5, 2, 2)
 

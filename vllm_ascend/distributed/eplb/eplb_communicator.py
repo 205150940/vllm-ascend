@@ -409,6 +409,7 @@ class _HixlSession:
         self._remote_engines: dict[int, str] = {}
         self._usable = False
         self._initializing = False
+        self._transfer_in_flight = False
 
     def initialize(self, communicators: dict[str, "AscendHixlEplbCommunicator"]) -> None:
         local_engine = ""
@@ -474,6 +475,19 @@ class _HixlSession:
     def check_usable(self) -> None:
         if not self._usable:
             raise RuntimeError("HIXL EPLB session is closed or failed") from self._error
+
+    def rebind_cpu_group(self, cpu_group: ProcessGroup) -> None:
+        """Use a rebuilt FT CPU group after the async worker has stopped."""
+        if self._group_error is not None:
+            raise RuntimeError("HIXL EPLB CPU group failed; worker must terminate") from self._group_error
+        self.check_usable()
+        if self._transfer_in_flight or self._requests:
+            raise RuntimeError("HIXL EPLB cannot rebind a CPU group while transfers are pending")
+        rank = cpu_group.rank()
+        world_size = cpu_group.size()
+        self._cpu_group = cpu_group
+        self._rank = rank
+        self._world_size = world_size
 
     def _initialize_phase(self, operation: Callable[[], None], name: str) -> None:
         local_error: Exception | None = None

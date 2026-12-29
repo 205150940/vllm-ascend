@@ -20,8 +20,10 @@ from torch.distributed import ReduceOp, all_gather_object, all_reduce
 from vllm.config.utils import hash_config_cached
 from vllm.distributed import get_ep_group, get_eplb_group
 from vllm.distributed import parallel_state as _parallel_state
+from vllm.distributed.eplb import async_worker as _async_worker
 from vllm.distributed.eplb import eplb_state as _eplb_state
 from vllm.distributed.eplb.policy import AbstractEplbPolicy
+from vllm.distributed.eplb.policy_process import EplbPolicyProcess
 from vllm.distributed.parallel_state import (
     get_pp_group,
     get_tensor_model_parallel_rank,
@@ -269,7 +271,9 @@ def _get_async_worker_error(state: Any) -> Exception | None:
     if error is None and recoverable is not None:
         recoverable_error, epoch = recoverable
         if epoch == getattr(state, "ft_reset_epoch", epoch):
-            error = recoverable_error
+            # The worker exits after a recoverable FT failure and is replaced
+            # by retry, so a live HIXL session must not be invalidated here.
+            return recoverable_error
     worker = getattr(state, "async_worker", None)
     if worker is not None and not worker.is_alive():
         stop_event = getattr(state, "async_worker_stop", None)
@@ -295,6 +299,43 @@ def _raise_if_async_worker_stopped(state: Any) -> None:
     if session is not None and session._error is not None:
         state.raise_if_close_failed()
     raise error
+
+
+def _start_retry_async_worker(state) -> threading.Thread:
+    """Start a retry worker before creating its policy subprocess."""
+    rank = get_eplb_group().device_group.rank()
+    device_index = state.device_index
+    worker_generation = state._eplb_worker_generation
+    assert state.is_async
+
+    def thread_target() -> None:
+        policy_process = None
+        try:
+            assert device_index is not None
+            torch.accelerator.set_device_index(device_index)
+            stream = torch.Stream(device=torch.accelerator.current_accelerator())
+            policy_process = EplbPolicyProcess(state.policy)
+            if state.async_worker_stop.is_set() or worker_generation != state._eplb_worker_generation:
+                return
+            state.policy_process = policy_process
+            _async_worker.transfer_run_periodically(
+                state=state,
+                stream=stream,
+                is_profile=False,
+            )
+        except Exception as exc:
+            if not state.async_worker_stop.is_set() and worker_generation == state._eplb_worker_generation:
+                state.async_worker_fatal_error = exc
+                _async_worker.logger.exception("async loop error (Rank %d): %s", rank, str(exc))
+        finally:
+            if policy_process is not None:
+                policy_process.close()
+                if state.policy_process is policy_process:
+                    state.policy_process = None
+
+    thread = threading.Thread(target=thread_target, daemon=True)
+    thread.start()
+    return thread
 
 
 class AscendEplbState(_eplb_state.EplbState):
@@ -325,6 +366,8 @@ class AscendEplbState(_eplb_state.EplbState):
         self._suspended = False
         self._close_error: Exception | None = None
         self._hixl_session: _HixlSession | None = None
+        self._async_result_lock = threading.Lock()
+        self._eplb_worker_generation = 0
         self._exporter: PlacementExporter | None = None
         self._placement_model_roles: dict[str, str] = {}
         self._last_included_load_steps: torch.Tensor | None = None
@@ -567,24 +610,20 @@ class AscendEplbState(_eplb_state.EplbState):
             if isinstance(layer.eplb_state, AscendEplbLayerState):
                 layer.eplb_state.allgather_record_tensor = self.allgather_record_tensor
 
-    def wait_for_rearrangement(self, stream) -> bool:
+    def wait_for_rearrangement(self, stream, worker_generation: int | None = None) -> bool:
         """Allow an idle worker to stop without recording a fake device event."""
-        while not self._stop_async.is_set():
+
+        def stopped() -> bool:
+            return self._stop_async.is_set() or (
+                worker_generation is not None and worker_generation != self._eplb_worker_generation
+            )
+
+        while not stopped():
             if self.rearrange_event._recorded.wait(_EPLB_EVENT_POLL_SECONDS):
-                if self._stop_async.is_set():
+                if stopped():
                     break
-                self._worker_rearrange_epoch = getattr(
-                    self,
-                    "rearrange_epoch",
-                    getattr(self, "ft_reset_epoch", 0),
-                )
-                self._worker_rearrange_group = getattr(
-                    self,
-                    "rearrange_cpu_group",
-                    None,
-                )
                 self.rearrange_event.wait(stream=stream)
-                return not self._stop_async.is_set()
+                return not stopped()
         return False
 
     def stop_async_loop(self) -> None:
@@ -610,6 +649,49 @@ class AscendEplbState(_eplb_state.EplbState):
         if worker.is_alive():
             raise TimeoutError("EPLB background worker could not be stopped; worker must terminate")
         self.async_worker = None
+
+    def stop_async_loop_for_retry(self) -> None:
+        """Retire the old async worker without waiting for an old collective."""
+        if not self.is_async:
+            return
+        self.raise_if_close_failed()
+        if self.uses_custom_load_stats:
+            self.get_rank_node_ids()
+        worker = self.async_worker
+        self._eplb_worker_generation += 1
+        self.async_worker_stop.set()
+        with self._async_result_lock:
+            for model_state in self.model_states.values():
+                model_state.__dict__.pop("_eplb_ready_work", None)
+                model_state.__dict__.pop("_eplb_ready_flag", None)
+                model_state.rebalanced = False
+                result = model_state.pending_result
+                model_state.pending_result = None
+                if result is not None:
+                    result.consumed_event.record()
+        if worker is not None:
+            threading.Thread(
+                target=worker.join,
+                name="EPLBWorkerReaper",
+                daemon=True,
+            ).start()
+        elif self.policy_process is not None:
+            self.policy_process.close()
+        self.async_worker = None
+        self.policy_process = None
+
+    def start_async_loop_after_retry(self) -> None:
+        """Start a fresh async worker after FT has rebuilt its process groups."""
+        if not self.is_async:
+            return
+        if self._hixl_session is not None:
+            self._hixl_session.rebind_cpu_group(get_eplb_group().cpu_group)
+        self.async_worker_fatal_error = None
+        self.async_worker_recoverable_error = None
+        vars(self).pop("async_worker_error", None)
+        if self._prepare_async_loop() and self.async_worker is None:
+            self.async_worker_stop.clear()
+            self.async_worker = _start_retry_async_worker(self)
 
     def close(self) -> None:
         """Close EPLB while its CPU groups and NPU mappings are still alive."""
@@ -639,18 +721,23 @@ class AscendEplbState(_eplb_state.EplbState):
             ) from self._close_error
 
     def start_async_loop(self, *args, **kwargs) -> None:
-        if not self._suspended:
-            communicators = {
-                key: model_state.communicator
-                for key, model_state in self.model_states.items()
-                if isinstance(model_state.communicator, AscendHixlEplbCommunicator)
-            }
-            if communicators and self._hixl_session is None:
-                self._hixl_session = _HixlSession(next(iter(communicators.values()))._cpu_group)
-                self._hixl_session.initialize(communicators)
-            if self._hixl_session is not None:
-                self._hixl_session.check_usable()
+        if self._prepare_async_loop():
             super().start_async_loop(*args, **kwargs)
+
+    def _prepare_async_loop(self) -> bool:
+        if self._suspended:
+            return False
+        communicators = {
+            key: model_state.communicator
+            for key, model_state in self.model_states.items()
+            if isinstance(model_state.communicator, AscendHixlEplbCommunicator)
+        }
+        if communicators and self._hixl_session is None:
+            self._hixl_session = _HixlSession(next(iter(communicators.values()))._cpu_group)
+            self._hixl_session.initialize(communicators)
+        if self._hixl_session is not None:
+            self._hixl_session.check_usable()
+        return True
 
     def _initialize_load_stats_state(self, model_state: Any) -> None:
         model_state._last_committed_mean_ratios = np.full(
@@ -899,8 +986,6 @@ class AscendEplbState(_eplb_state.EplbState):
             )
         for model_state in self.model_states.values():
             model_state.rebalanced = True
-        self.rearrange_epoch = getattr(self, "ft_reset_epoch", 0)
-        self.rearrange_cpu_group = get_eplb_group().cpu_group
         self.rearrange_event.record()
 
     def _has_global_fresh_recorded_load(self) -> bool:

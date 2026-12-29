@@ -214,7 +214,11 @@ class WorkerSentinel(GPUWorkerSentinel):
             if isinstance(preparation, WorkerRecoveryResult):
                 return preparation
             local_kv_uce, transfer_state, recover_graphs = preparation
+        eplb_state = getattr(getattr(self.worker, "model_runner", None), "eplb_state", None)
+        restart_eplb = is_retry and eplb_state is not None and getattr(eplb_state, "is_async", False)
         self._requires_restart = True
+        if restart_eplb:
+            eplb_state.stop_async_loop_for_retry()
         self.reset_device()
         super().retry(ft_request)
         if use_cann_megamoe(self.worker.vllm_config):
@@ -223,6 +227,8 @@ class WorkerSentinel(GPUWorkerSentinel):
         logger.info("[FT] Recovery groups rebuilt: request_id=%s rank=%s", ft_request.request_id, self.worker.rank)
         if is_retry:
             self._restore_after_retry(ft_request.request_id, transfer_state, recover_graphs)
+        if restart_eplb:
+            eplb_state.start_async_loop_after_retry()
         self._requires_restart = False
         self.fault_info = None
         self.worker_faulted = False
@@ -356,6 +362,10 @@ class WorkerSentinel(GPUWorkerSentinel):
         """
         self._validate_scale_down_preconditions()
         super().scale_down(ft_request)
+        eplb_state = self.worker.model_runner.eplb_state
+        if eplb_state is not None:
+            eplb_state.is_async = False
+            eplb_state._suspended = True
 
         # Verify the redistributed model is runnable before reporting healthy.
         parallel_config = self.worker.parallel_config

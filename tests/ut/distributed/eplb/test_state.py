@@ -469,6 +469,8 @@ def _shutdown_state():
     state._hixl_session = None
     state._close_error = None
     state._suspended = False
+    state._async_result_lock = threading.Lock()
+    state._eplb_worker_generation = 0
     state._stop_async = threading.Event()
     state._close_error = None
     state.is_async = True
@@ -604,6 +606,159 @@ def test_normal_async_worker_stop_does_not_fail_hixl_session():
     assert eplb_state._get_async_worker_error(state) is None
     assert session._error is None
     assert session._usable
+
+
+def test_recoverable_worker_error_keeps_hixl_session_reusable_until_retry():
+    state = _shutdown_state()
+    state.ft_reset_epoch = 3
+    error = RuntimeError("planner failed")
+    state.async_worker_recoverable_error = (error, state.ft_reset_epoch)
+    state.async_worker = SimpleNamespace(is_alive=lambda: False)
+    session = MagicMock(spec=_HixlSession)
+    session._error = None
+    session._usable = True
+    state._hixl_session = session
+
+    assert eplb_state._get_async_worker_error(state) is error
+    assert session._error is None
+    assert session._usable
+
+
+def test_retry_detaches_stuck_worker_and_wakes_pending_result():
+    state = _shutdown_state()
+    state.async_worker_stop = state._stop_async = threading.Event()
+    state.policy_process = None
+    state._async_result_lock = threading.Lock()
+    state._eplb_worker_generation = 4
+    release = threading.Event()
+    consumed = threading.Event()
+    consumed_event = MagicMock()
+    consumed_event.wait.side_effect = lambda: consumed.wait(1)
+    consumed_event.record.side_effect = consumed.set
+    model_state = SimpleNamespace(
+        rebalanced=True,
+        pending_result=SimpleNamespace(consumed_event=consumed_event),
+        _eplb_ready_work=object(),
+        _eplb_ready_flag=object(),
+    )
+    state.model_states = {"main": model_state}
+    old_worker = threading.Thread(target=release.wait, args=(5,), daemon=True)
+    old_worker.start()
+    state.async_worker = old_worker
+
+    state.stop_async_loop_for_retry()
+
+    assert old_worker.is_alive()
+    assert state.async_worker is None
+    assert state._eplb_worker_generation == 5
+    assert not model_state.rebalanced
+    assert model_state.pending_result is None
+    consumed_event.record.assert_called_once_with()
+    assert not hasattr(model_state, "_eplb_ready_work")
+    assert not hasattr(model_state, "_eplb_ready_flag")
+    release.set()
+    old_worker.join(timeout=1)
+    assert not old_worker.is_alive()
+
+
+def test_wait_for_rearrangement_exits_when_worker_generation_changes():
+    state = _shutdown_state()
+    state._eplb_worker_generation = 2
+    state.rearrange_event = SimpleNamespace(_recorded=threading.Event(), wait=MagicMock())
+
+    assert not state.wait_for_rearrangement(None, worker_generation=1)
+    state.rearrange_event.wait.assert_not_called()
+
+
+def test_retry_prewarms_rank_node_ids_before_group_rebuild():
+    state = _shutdown_state()
+    state.async_worker_stop = state._stop_async = threading.Event()
+    state.policy_process = None
+    state.policy = SimpleNamespace(prepare_local_load_stats=lambda _loads: None)
+    state.get_rank_node_ids = MagicMock()
+
+    state.stop_async_loop_for_retry()
+
+    state.get_rank_node_ids.assert_called_once_with()
+
+
+def test_retry_starts_new_async_worker_on_rebuilt_hixl_group(monkeypatch):
+    state = _shutdown_state()
+    state.async_worker_stop = state._stop_async = threading.Event()
+    state.policy_process = None
+    state.async_worker_fatal_error = RuntimeError("old worker failed")
+    state.async_worker_recoverable_error = (RuntimeError("old planner failed"), 1)
+    state.async_worker_error = RuntimeError("older worker failed")
+    session = MagicMock(spec=_HixlSession)
+    state._hixl_session = session
+    new_group = object()
+    monkeypatch.setattr(
+        eplb_state,
+        "get_eplb_group",
+        lambda: SimpleNamespace(cpu_group=new_group),
+    )
+    new_worker = object()
+
+    def start_retry(loop_state):
+        loop_state.async_worker_stop.clear()
+        loop_state.async_worker = new_worker
+
+    monkeypatch.setattr(eplb_state, "_start_retry_async_worker", start_retry)
+
+    state.start_async_loop_after_retry()
+
+    session.rebind_cpu_group.assert_called_once_with(new_group)
+    session.check_usable.assert_called_once_with()
+    assert state.async_worker is new_worker
+    assert state.async_worker_fatal_error is None
+    assert state.async_worker_recoverable_error is None
+    assert getattr(state, "async_worker_error", None) is None
+
+
+def test_retry_worker_starts_before_policy_process_is_ready(monkeypatch):
+    state = _shutdown_state()
+    state.device_index = 0
+    state.policy = object()
+    state.async_worker_stop = state._stop_async
+    state.async_worker_fatal_error = None
+    process = MagicMock()
+    factory_started = threading.Event()
+    release_factory = threading.Event()
+    factory_threads = []
+    active_processes = []
+
+    def policy_factory(policy):
+        assert policy is state.policy
+        factory_threads.append(threading.current_thread())
+        factory_started.set()
+        assert release_factory.wait(1)
+        return process
+
+    def run_periodically(*, state, stream, is_profile):
+        active_processes.append(state.policy_process)
+
+    monkeypatch.setattr(
+        eplb_state,
+        "get_eplb_group",
+        lambda: SimpleNamespace(device_group=SimpleNamespace(rank=lambda: 0)),
+    )
+    monkeypatch.setattr(torch.accelerator, "set_device_index", lambda _index: None)
+    monkeypatch.setattr(torch.accelerator, "current_accelerator", lambda: "cpu")
+    monkeypatch.setattr(torch, "Stream", lambda device: object())
+    monkeypatch.setattr(eplb_state, "EplbPolicyProcess", policy_factory)
+    monkeypatch.setattr(eplb_state._async_worker, "transfer_run_periodically", run_periodically)
+
+    worker = eplb_state._start_retry_async_worker(state)
+
+    assert factory_started.wait(1)
+    assert worker.is_alive()
+    assert factory_threads[0] is worker
+    release_factory.set()
+    worker.join(timeout=1)
+
+    assert active_processes == [process]
+    process.close.assert_called_once_with()
+    assert state.policy_process is None
 
 
 @pytest.mark.parametrize("entry", ["step", "ready", "close"])
