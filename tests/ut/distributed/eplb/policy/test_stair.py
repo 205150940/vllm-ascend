@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import cloudpickle
 import numpy as np
 import torch
 from vllm.distributed.eplb.policy import AbstractEplbPolicy
@@ -23,6 +25,21 @@ class TestStairLoadStatistics(unittest.TestCase):
     def test_policy_implements_upstream_abstract_contract(self):
         self.assertTrue(issubclass(StairEplbPolicy, AbstractEplbPolicy))
         self.assertFalse(StairEplbPolicy.__abstractmethods__)
+
+    def test_policy_serialization_omits_interpreter_local_planner_resources(self):
+        policy = StairEplbPolicy(StairConfig())
+        process = threading.Lock()
+        connection = threading.Lock()
+        policy._planner_process = process
+        policy._planner_connection = connection
+
+        restored = cloudpickle.loads(cloudpickle.dumps(policy))
+
+        self.assertIs(policy._planner_process, process)
+        self.assertIs(policy._planner_connection, connection)
+        self.assertEqual(restored.config, policy.config)
+        self.assertIsNone(restored._planner_process)
+        self.assertIsNone(restored._planner_connection)
 
     @patch("vllm_ascend.distributed.eplb.policy.stair.get_eplb_group")
     def test_upstream_contract_flattens_complete_plan(self, get_eplb_group):

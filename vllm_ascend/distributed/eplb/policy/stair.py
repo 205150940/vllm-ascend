@@ -166,6 +166,19 @@ class StairEplbPolicy(AbstractEplbPolicy):
         self._planner_process: subprocess.Popen[bytes] | None = None
         self._planner_connection: Connection | None = None
 
+    def __getstate__(self) -> dict[str, object]:
+        state = self.__dict__.copy()
+        # These resources belong to the current interpreter. A serialized copy
+        # lazily starts its own planner on the first planning request.
+        state.pop("_planner_process", None)
+        state.pop("_planner_connection", None)
+        return state
+
+    def __setstate__(self, state: dict[str, object]) -> None:
+        self.__dict__.update(state)
+        self._planner_process = None
+        self._planner_connection = None
+
     def _start_planner_process(self) -> None:
         process = self._planner_process
         if process is not None and process.poll() is None:
