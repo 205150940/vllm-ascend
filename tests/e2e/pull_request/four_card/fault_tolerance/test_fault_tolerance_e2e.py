@@ -39,6 +39,7 @@ FAULT_DETECTION_DEADLINE_S = 45
 # check more headroom than fault detection (still under
 # engine_recovery_timeout_sec=120, the busy-loop's own give-up point).
 SCALE_DOWN_DEADLINE_S = 90
+EPLB_RESUME_DEADLINE_S = 120
 
 # Qwen3-30B-A3B has 128 routed experts; on EP=4, 48 redundant experts give
 # 44 physical slots per rank, so the 3 surviving ranks still have
@@ -70,64 +71,116 @@ _ANSWER_MAX_TOKENS = 16
 # original (so the all_reduce completes) and raises after it returns.
 _FAULT_INJECT_SITECUSTOMIZE = """\
 import builtins
+import inspect
 import os
+import signal
 import sys
 
-_SPEC = os.environ.get("VLLM_FT_TEST_INJECT_FAULT")
-_MODULE = "vllm.v1.worker.gpu.dp_utils"
-_FUNC = "sync_cudagraph_and_dp_padding"
+_KIND = os.environ.get("VLLM_FT_TEST_INJECT_KIND", "dp")
 
-if _SPEC:
-    _f = dict(kv.split("=", 1) for kv in _SPEC.split(","))
-    _RANK, _STEP = int(_f["rank"]), int(_f["step"])
-    _steps = [0]
 
-    def _patch(m):
-        import inspect
+def _patch_dp(m):
+    spec = os.environ.get("VLLM_FT_TEST_INJECT_FAULT")
+    if not spec:
+        return
+    fields = dict(kv.split("=", 1) for kv in spec.split(","))
+    rank, step = int(fields["rank"]), int(fields["step"])
+    steps = [0]
+    original = m.sync_cudagraph_and_dp_padding
+    signature = inspect.signature(original)
 
-        _orig = getattr(m, _FUNC)
-        _sig = inspect.signature(_orig)
+    def wrapped(*args, **kwargs):
+        result = original(*args, **kwargs)
+        bound = signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        if bound.arguments.get("dp_rank") == rank:
+            steps[0] += 1
+            if steps[0] == step:
+                raise RuntimeError(
+                    "FT test fault injection (rank=%d step=%d)"
+                    % (rank, step)
+                )
+        return result
 
-        def _wrapped(*args, **kwargs):
-            result = _orig(*args, **kwargs)
-            bound = _sig.bind(*args, **kwargs)
-            bound.apply_defaults()
-            dp_rank = bound.arguments.get("dp_rank")
-            if dp_rank == _RANK:
-                _steps[0] += 1
-                if _steps[0] == _STEP:
-                    raise RuntimeError(
-                        "FT test fault injection (rank=%d step=%d)"
-                        % (_RANK, _STEP)
-                    )
-            return result
+    m.sync_cudagraph_and_dp_padding = wrapped
+    m._ft_patched = True
 
-        setattr(m, _FUNC, _wrapped)
 
-    _real_import = builtins.__import__
+def _eplb_rank():
+    visible = os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "")
+    try:
+        return int(visible.split(",", 1)[0])
+    except ValueError:
+        return -1
 
-    def _hook(name, *a, **k):
-        module = _real_import(name, *a, **k)
-        m = sys.modules.get(_MODULE)
+
+def _patch_eplb(m):
+    rank = int(os.environ.get("VLLM_FT_TEST_EPLB_RANK", "-1"))
+    action = os.environ.get("VLLM_FT_TEST_EPLB_ACTION", "")
+    gate = os.environ.get("VLLM_FT_TEST_EPLB_GATE", "")
+    resumed = os.environ.get("VLLM_FT_TEST_EPLB_RESUMED", "")
+    communicator_cls = getattr(m, "AscendGlooEplbCommunicator", None)
+    if communicator_cls is None or action not in ("raise", "kill") or not gate:
+        return
+    original = communicator_cls.execute
+    consumed = gate + ".consumed"
+
+    def wrapped(self, *args, **kwargs):
+        if _eplb_rank() == rank:
+            if os.path.exists(gate):
+                try:
+                    os.unlink(gate)
+                except FileNotFoundError:
+                    pass
+                else:
+                    with open(consumed, "a"):
+                        pass
+                    if action == "raise":
+                        raise RuntimeError(
+                            "EPLB FT test fault injection (rank=%d action=raise)"
+                            % rank
+                        )
+                    os.kill(os.getpid(), signal.SIGKILL)
+                    os._exit(137)
+            elif resumed and os.path.exists(consumed):
+                with open(resumed, "a"):
+                    pass
+        return original(self, *args, **kwargs)
+
+    communicator_cls.execute = wrapped
+    m._ft_eplb_patched = True
+
+
+def _patch_loaded():
+    if _KIND == "dp":
+        module = sys.modules.get("vllm.v1.worker.gpu.dp_utils")
         if (
-            m is not None
-            and hasattr(m, _FUNC)
-            and not getattr(m, "_ft_patched", False)
+            module is not None
+            and hasattr(module, "sync_cudagraph_and_dp_padding")
+            and not getattr(module, "_ft_patched", False)
         ):
-            m._ft_patched = True
-            _patch(m)
-        return module
+            _patch_dp(module)
+    elif _KIND == "eplb":
+        module = sys.modules.get("vllm_ascend.distributed.eplb.eplb_communicator")
+        if module is not None and not getattr(module, "_ft_eplb_patched", False):
+            _patch_eplb(module)
 
-    builtins.__import__ = _hook
+
+_real_import = builtins.__import__
+
+
+def _hook(name, *args, **kwargs):
+    module = _real_import(name, *args, **kwargs)
+    _patch_loaded()
+    return module
+
+
+builtins.__import__ = _hook
+_patch_loaded()
 """
 
 
-def _install_fault_injection(monkeypatch, tmp_path, rank: int, step: int) -> None:
-    """Arrange for the DP all_reduce sync to raise on ``rank`` at serving ``step``.
-
-    Writes a ``sitecustomize.py`` and prepends its dir to PYTHONPATH so every
-    vLLM subprocess picks it up; the fault spec is read from the environment.
-    """
+def _install_sitecustomize(monkeypatch, tmp_path) -> None:
     site_dir = tmp_path / "ft_inject"
     site_dir.mkdir()
     (site_dir / "sitecustomize.py").write_text(_FAULT_INJECT_SITECUSTOMIZE)
@@ -136,7 +189,29 @@ def _install_fault_injection(monkeypatch, tmp_path, rank: int, step: int) -> Non
         "PYTHONPATH",
         str(site_dir) + (os.pathsep + existing if existing else ""),
     )
+
+
+def _install_fault_injection(monkeypatch, tmp_path, rank: int, step: int) -> None:
+    """Arrange for the DP all_reduce sync to raise on ``rank`` at serving ``step``.
+
+    Writes a ``sitecustomize.py`` and prepends its dir to PYTHONPATH so every
+    vLLM subprocess picks it up; the fault spec is read from the environment.
+    """
+    _install_sitecustomize(monkeypatch, tmp_path)
+    monkeypatch.setenv("VLLM_FT_TEST_INJECT_KIND", "dp")
     monkeypatch.setenv("VLLM_FT_TEST_INJECT_FAULT", f"rank={rank},step={step}")
+
+
+def _install_eplb_fault_injection(monkeypatch, tmp_path, rank: int, action: str):
+    _install_sitecustomize(monkeypatch, tmp_path)
+    gate = tmp_path / "eplb_fault.gate"
+    resumed = tmp_path / "eplb_fault.resumed"
+    monkeypatch.setenv("VLLM_FT_TEST_INJECT_KIND", "eplb")
+    monkeypatch.setenv("VLLM_FT_TEST_EPLB_RANK", str(rank))
+    monkeypatch.setenv("VLLM_FT_TEST_EPLB_ACTION", action)
+    monkeypatch.setenv("VLLM_FT_TEST_EPLB_GATE", str(gate))
+    monkeypatch.setenv("VLLM_FT_TEST_EPLB_RESUMED", str(resumed))
+    return gate, tmp_path / "eplb_fault.gate.consumed", resumed
 
 
 # ---------------------------------------------------------------------------
@@ -263,6 +338,33 @@ def _ft_manager(
     )
 
 
+def _eplb_ft_args() -> list[str]:
+    return [
+        "--max-num-batched-tokens",
+        "512",
+        "--compilation-config",
+        json.dumps(
+            {
+                "cudagraph_mode": "FULL_AND_PIECEWISE",
+                "cudagraph_capture_sizes": [4, 8, 12, 16, 20, 24, 28, 32],
+            }
+        ),
+        "--enable-eplb",
+        "--eplb-config",
+        json.dumps(
+            {
+                "window_size": 2,
+                "step_interval": 2,
+                "num_redundant_experts": NUM_REDUNDANT_EXPERTS,
+                "log_balancedness": False,
+                "use_async": True,
+                "policy": "stair",
+                "communicator": "torch_gloo",
+            }
+        ),
+    ]
+
+
 def _server_for_rank(servers: list[tuple[RemoteOpenAIServer, list[str]]], rank: int) -> RemoteOpenAIServer:
     """Locate the server for a DP rank."""
     for server, sargs in servers:
@@ -322,9 +424,15 @@ def _apply_ft(
 
 def _assert_serving_and_healthy(
     servers: tuple[RemoteOpenAIServer, ...],
+    deadline_s: int = FAULT_DETECTION_DEADLINE_S,
 ) -> None:
     """Wait until every engine is healthy, then serve one request per server."""
-    healthy = _wait_for_engines(list(servers), match_key="status", match_values={"healthy"})
+    healthy = _wait_for_engines(
+        list(servers),
+        match_key="status",
+        match_values={"healthy"},
+        deadline_s=deadline_s,
+    )
     assert all(healthy), healthy
     _in_parallel(lambda s: _complete(s.get_client()), servers)
 
@@ -414,6 +522,26 @@ def _driving(*servers: RemoteOpenAIServer):
         stop.set()
         for t in threads:
             t.join(timeout=2)
+
+
+def _wait_for_marker_while_driving(
+    servers: tuple[RemoteOpenAIServer, ...],
+    marker,
+    deadline_s: int = EPLB_RESUME_DEADLINE_S,
+) -> None:
+    deadline = time.monotonic() + deadline_s
+    with _driving(*servers):
+        while time.monotonic() < deadline:
+            if marker.exists():
+                return
+            time.sleep(0.2)
+    raise AssertionError(f"EPLB did not resume before {deadline_s}s: missing {marker}")
+
+
+def _imbalanced_eplb_drivers(
+    servers: tuple[RemoteOpenAIServer, ...],
+) -> tuple[RemoteOpenAIServer, ...]:
+    return (servers[0], servers[0], *servers[1:])
 
 
 # ---------------------------------------------------------------------------
@@ -611,4 +739,141 @@ def test_scale_down_removes_dead_rank_and_recovers():
 
         # 5. Factual answers on the survivors: the re-hosted experts must
         #    produce correct completions on the shrunken DP group.
+        _assert_correct_answers(survivors)
+
+
+@pytest.mark.skipif(
+    not has_npu_ft_capability(),
+    reason="Requires at least 4 NPUs for DP=4 fault-tolerance testing",
+)
+def test_eplb_worker_fault_retry_resumes_eplb_and_recovers_accuracy(monkeypatch, tmp_path):
+    """An exception in async EPLB communication must recover through retry.
+
+    Once the test opens the fault gate, rank 3 raises the first time its Gloo
+    EPLB communicator executes. The fault must put all ranks into UNHEALTHY,
+    and retry must stop/rebuild the worker and process groups. A subsequent
+    EPLB communication on rank 3 writes the resume marker, proving async EPLB
+    continues after retry. Finally, all ranks must still answer correctly.
+    """
+    fault_rank = 3
+    gate, consumed, resumed = _install_eplb_fault_injection(
+        monkeypatch,
+        tmp_path,
+        rank=fault_rank,
+        action="raise",
+    )
+
+    with _ft_manager(
+        _eplb_ft_args(),
+        additional_config={"enable_prefill_mc2": True},
+    ) as servers:
+        all_ranks = tuple(_server_for_rank(servers, r) for r in range(DP_SIZE))
+
+        _assert_serving_and_healthy(all_ranks)
+        gate.write_text("trigger\n")
+        drivers = _imbalanced_eplb_drivers(all_ranks)
+
+        # Keep every engine stepping while giving rank 0 twice the load so the
+        # next EPLB cycle has an imbalance and must transfer experts.
+        with _driving(*drivers):
+            faulted = _wait_for_engines(
+                list(all_ranks),
+                match_key="status",
+                match_values={"unhealthy"},
+            )
+
+        assert consumed.exists(), "The injected fault never reached async EPLB communication"
+        for rank, engine_status in enumerate(faulted):
+            assert engine_status is not None, (
+                f"rank {rank} did not report UNHEALTHY within {FAULT_DETECTION_DEADLINE_S}s -- "
+                "the EPLB communication fault likely hung"
+            )
+        assert faulted[fault_rank].get("fault_info"), faulted[fault_rank]
+        assert not resumed.exists(), "EPLB communicated after the fault but before retry"
+
+        round_id = str(uuid.uuid4())
+        for server in all_ranks:
+            _apply_ft(server, "retry", request_id=round_id)
+
+        _assert_serving_and_healthy(all_ranks, deadline_s=EPLB_RESUME_DEADLINE_S)
+
+        # The retry worker must make progress far enough to enter EPLB
+        # communication again under the same imbalanced load.
+        _wait_for_marker_while_driving(drivers, resumed)
+        _assert_correct_answers(all_ranks)
+
+
+@pytest.mark.skipif(
+    not has_npu_scale_down_capability(),
+    reason="Requires at least 4 NPUs and npu_moe_distribute_dispatch_v2 (CANN V3+) for DP=4 scale-down testing",
+)
+def test_scale_down_during_eplb_communication_recovers_accuracy(monkeypatch, tmp_path):
+    """SIGKILL a worker while it is inside async EPLB communication, then scale down.
+
+    The fault hook consumes its gate and SIGKILLs rank 1 immediately before
+    entering the Gloo EPLB communicator's first transfer. Survivors must detect
+    the lost peer, redistribute the dead rank's experts during scale_down, and
+    produce correct completions on the shrunken DP group.
+    """
+    victim_rank = 1
+    gate, consumed, _ = _install_eplb_fault_injection(
+        monkeypatch,
+        tmp_path,
+        rank=victim_rank,
+        action="kill",
+    )
+
+    with _ft_manager(
+        _eplb_ft_args(),
+        additional_config={"enable_prefill_mc2": True},
+    ) as servers:
+        servers_by_rank = {r: _server_for_rank(servers, r) for r in range(DP_SIZE)}
+        all_ranks = tuple(servers_by_rank[r] for r in range(DP_SIZE))
+        survivor_ranks = [r for r in range(DP_SIZE) if r != victim_rank]
+        survivors = tuple(servers_by_rank[r] for r in survivor_ranks)
+
+        _assert_serving_and_healthy(all_ranks)
+        gate.write_text("trigger\n")
+        drivers = _imbalanced_eplb_drivers(all_ranks)
+
+        # Keep every engine stepping under an imbalanced load so the async
+        # EPLB worker enters the communicator and the victim is killed there.
+        with _driving(*drivers):
+            faulted = _wait_for_engines(
+                list(all_ranks),
+                match_key="status",
+                match_values={"dead", "unhealthy"},
+            )
+
+        assert consumed.exists(), "The victim never reached async EPLB communication"
+        for rank, engine_status in enumerate(faulted):
+            assert engine_status is not None, (
+                f"rank {rank} did not report the EPLB-process kill within {FAULT_DETECTION_DEADLINE_S}s"
+            )
+            if rank == victim_rank:
+                assert engine_status["status"] == "dead", engine_status
+            else:
+                assert engine_status["status"] == "unhealthy", engine_status
+                assert engine_status.get("fault_info"), engine_status
+
+        round_id = str(uuid.uuid4())
+        for server in survivors:
+            _apply_ft(
+                server,
+                "scale_down",
+                {"removed_dp_ranks": [victim_rank]},
+                request_id=round_id,
+            )
+
+        recovered = _wait_for_engines(
+            list(survivors),
+            match_key="status",
+            match_values={"healthy"},
+            deadline_s=SCALE_DOWN_DEADLINE_S,
+        )
+        for rank, engine_status in zip(survivor_ranks, recovered):
+            assert engine_status is not None, (
+                f"survivor {rank} did not recover after EPLB-process kill during scale_down"
+            )
+        _in_parallel(lambda s: _complete(s.get_client()), survivors)
         _assert_correct_answers(survivors)
